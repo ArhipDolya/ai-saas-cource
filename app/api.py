@@ -1,13 +1,28 @@
 import asyncio
+import json
 import logging
 import os
 from http import HTTPMethod, HTTPStatus
+from typing import Any
 
 import psycopg
 from aiohttp import web
 from aiohttp.typedefs import Handler
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.actions import (
+    ActionResolutionResult,
+    InMemoryPendingActionStore,
+    PendingActionConflictError,
+    PendingActionNotFoundError,
+    PendingActionRecord,
+    PendingActionStore,
+    PendingActionValidationError,
+    PostgresPendingActionStore,
+    build_action_cancellation_answer,
+    build_action_confirmation_answer,
+    serialize_pending_action,
+)
 from app.ai import (
     GeminiAnalysisError,
     GeminiConfigurationError,
@@ -39,7 +54,6 @@ from app.expenses import (
 )
 from app.prompts import PromptTemplateError
 
-
 AUTH_LOGIN_PATH = "/api/auth/login"
 AUTH_SESSION_PATH = "/api/auth/session"
 TRANSACTIONS_PATH = "/api/transactions"
@@ -47,6 +61,8 @@ TRANSACTION_ITEM_PATH = "/api/transactions/{id}"
 SUMMARY_PATH = "/api/summary"
 AI_ANALYZE_TRANSACTIONS_PATH = "/api/ai/analyze-transactions"
 AI_CHAT_PATH = "/api/ai/chat"
+AI_ACTION_CONFIRM_PATH = "/api/ai/actions/{action_id}/confirm"
+AI_ACTION_CANCEL_PATH = "/api/ai/actions/{action_id}/cancel"
 DEFAULT_API_HOST = "0.0.0.0"  # Bind all interfaces for local and Docker access
 DEFAULT_API_PORT = 8000  # Default HTTP port for backend API
 API_HOST_VARIABLE = "API_HOST"
@@ -64,6 +80,7 @@ AI_CONFIG_ERROR_MESSAGE = (
     "AI-аналіз недоступний: перевірте налаштування GEMINI_API_KEY."
 )
 CHAT_STORAGE_ERROR_MESSAGE = "Failed to load or save chat history."
+ACTION_STORAGE_ERROR_MESSAGE = "Failed to process AI pending action."
 CREATE_TRANSACTION_ERROR_MESSAGE = "Failed to save transaction."
 DELETE_TRANSACTION_ERROR_MESSAGE = "Failed to delete transaction."
 DATABASE_ERROR_MESSAGE = "Failed to fetch transactions."
@@ -84,6 +101,9 @@ CHAT_SERVICE_KEY: web.AppKey[ProjectChatService] = web.AppKey(
     "chat_service",
     ProjectChatService,
 )
+PENDING_ACTION_STORE_KEY: web.AppKey[Any] = web.AppKey(
+    "pending_action_store",
+)
 PUBLIC_PATHS = frozenset({AUTH_LOGIN_PATH})
 LOGGER = logging.getLogger(__name__)
 
@@ -94,6 +114,7 @@ async def start_api_server(
     auth_service: AdminAuthService,
     analysis_service: TransactionAnalysisService | None = None,
     chat_service: ProjectChatService | None = None,
+    pending_action_store: PendingActionStore | None = None,
     host: str = DEFAULT_API_HOST,
     port: int = DEFAULT_API_PORT,
 ) -> web.AppRunner:
@@ -102,6 +123,7 @@ async def start_api_server(
         auth_service=auth_service,
         analysis_service=analysis_service,
         chat_service=chat_service,
+        pending_action_store=pending_action_store,
     )
     runner = web.AppRunner(app)
     await runner.setup()
@@ -124,14 +146,23 @@ def create_api_app(
     auth_service: AdminAuthService,
     analysis_service: TransactionAnalysisService | None = None,
     chat_service: ProjectChatService | None = None,
+    pending_action_store: PendingActionStore | None = None,
 ) -> web.Application:
+    resolved_action_store = _resolve_pending_action_store(
+        expense_service=expense_service,
+        chat_service=chat_service,
+        pending_action_store=pending_action_store,
+    )
+    resolved_chat_service = chat_service or ProjectChatService(
+        expense_service=expense_service,
+        pending_action_store=resolved_action_store,
+    )
     app = web.Application(middlewares=[require_admin_auth_middleware])
     app[EXPENSE_SERVICE_KEY] = expense_service
     app[AUTH_SERVICE_KEY] = auth_service
     app[ANALYSIS_SERVICE_KEY] = analysis_service or TransactionAnalysisService()
-    app[CHAT_SERVICE_KEY] = chat_service or ProjectChatService(
-        expense_service=expense_service,
-    )
+    app[CHAT_SERVICE_KEY] = resolved_chat_service
+    app[PENDING_ACTION_STORE_KEY] = resolved_action_store
     app.router.add_post(AUTH_LOGIN_PATH, handle_login)
     app.router.add_options(AUTH_LOGIN_PATH, handle_cors_preflight)
     app.router.add_get(AUTH_SESSION_PATH, handle_session_check)
@@ -153,6 +184,10 @@ def create_api_app(
     )
     app.router.add_post(AI_CHAT_PATH, handle_chat)
     app.router.add_options(AI_CHAT_PATH, handle_cors_preflight)
+    app.router.add_post(AI_ACTION_CONFIRM_PATH, handle_confirm_action)
+    app.router.add_options(AI_ACTION_CONFIRM_PATH, handle_cors_preflight)
+    app.router.add_post(AI_ACTION_CANCEL_PATH, handle_cancel_action)
+    app.router.add_options(AI_ACTION_CANCEL_PATH, handle_cors_preflight)
     return app
 
 
@@ -523,12 +558,176 @@ async def handle_chat(request: web.Request) -> web.Response:
             context_label="AI chat",
         )
 
+    response_payload: dict[str, object] = {
+        "answer": reply.answer,
+        "thread_id": reply.thread_id,
+    }
+    if reply.pending_action is not None:
+        response_payload["pending_action"] = reply.pending_action
+
+    return web.json_response(
+        data=response_payload,
+        status=HTTPStatus.OK,
+        headers=CORS_HEADERS,
+    )
+
+
+async def handle_confirm_action(request: web.Request) -> web.Response:
+    """Validate and confirm a pending AI action, saving the resulting transaction."""
+    action_id = request.match_info.get("action_id", "")
+    try:
+        raw_payload = await _read_optional_json_body(request)
+    except ValueError:
+        return web.json_response(
+            data={"detail": INVALID_JSON_MESSAGE},
+            status=HTTPStatus.BAD_REQUEST,
+            headers=CORS_HEADERS,
+        )
+
+    action_store: PendingActionStore = request.app[PENDING_ACTION_STORE_KEY]
+    expense_service = request.app[EXPENSE_SERVICE_KEY]
+    try:
+        result: ActionResolutionResult = await asyncio.to_thread(
+            action_store.confirm_action,
+            action_id=action_id,
+            expense_service=expense_service,
+            payload_override=raw_payload,
+        )
+    except (
+        PendingActionValidationError,
+        PendingActionNotFoundError,
+        PendingActionConflictError,
+        SQLAlchemyError,
+    ) as error:
+        return _pending_action_error_response(
+            error=error,
+            action_id=action_id,
+            action_label="confirm",
+        )
+
+    response_data: dict[str, object] = {
+        "action_id": result.action.action_id,
+        "thread_id": result.action.thread_id,
+        "status": result.action.status,
+        "action_type": result.action.action_type,
+        "answer": build_action_confirmation_answer(action=result.action),
+        "pending_action": serialize_pending_action(result.action),
+    }
+    if result.created_transaction is not None:
+        response_data["transaction"] = _serialize_transaction(
+            result.created_transaction,
+        )
+
+    return web.json_response(
+        data=response_data,
+        status=HTTPStatus.OK,
+        headers=CORS_HEADERS,
+    )
+
+
+async def handle_cancel_action(request: web.Request) -> web.Response:
+    """Cancel a pending AI action without persisting any transaction."""
+    action_id = request.match_info.get("action_id", "")
+    try:
+        await _read_optional_json_body(request)
+    except ValueError:
+        return web.json_response(
+            data={"detail": INVALID_JSON_MESSAGE},
+            status=HTTPStatus.BAD_REQUEST,
+            headers=CORS_HEADERS,
+        )
+
+    action_store: PendingActionStore = request.app[PENDING_ACTION_STORE_KEY]
+    try:
+        cancelled_action: PendingActionRecord = await asyncio.to_thread(
+            action_store.cancel_action,
+            action_id=action_id,
+        )
+    except (
+        PendingActionValidationError,
+        PendingActionNotFoundError,
+        PendingActionConflictError,
+        SQLAlchemyError,
+    ) as error:
+        return _pending_action_error_response(
+            error=error,
+            action_id=action_id,
+            action_label="cancel",
+        )
+
     return web.json_response(
         data={
-            "answer": reply.answer,
-            "thread_id": reply.thread_id,
+            "action_id": cancelled_action.action_id,
+            "thread_id": cancelled_action.thread_id,
+            "status": cancelled_action.status,
+            "action_type": cancelled_action.action_type,
+            "answer": build_action_cancellation_answer(action=cancelled_action),
+            "pending_action": serialize_pending_action(cancelled_action),
         },
         status=HTTPStatus.OK,
+        headers=CORS_HEADERS,
+    )
+
+
+def _resolve_pending_action_store(
+    *,
+    expense_service: ExpenseService,
+    chat_service: ProjectChatService | None,
+    pending_action_store: PendingActionStore | None,
+) -> PendingActionStore:
+    if pending_action_store is not None:
+        return pending_action_store
+    if chat_service is not None:
+        return chat_service.pending_action_store
+    engine = getattr(expense_service, "engine", None)
+    if engine is not None:
+        return PostgresPendingActionStore(engine)
+    return InMemoryPendingActionStore()
+
+
+async def _read_optional_json_body(request: web.Request) -> object | None:
+    raw_bytes = await request.read()
+    if not raw_bytes.strip():
+        return None
+    return json.loads(raw_bytes.decode("utf-8"))
+
+
+def _pending_action_error_response(
+    *,
+    error: Exception,
+    action_id: str,
+    action_label: str,
+) -> web.Response:
+    if isinstance(error, PendingActionValidationError):
+        return web.json_response(
+            data={"detail": str(error)},
+            status=HTTPStatus.BAD_REQUEST,
+            headers=CORS_HEADERS,
+        )
+    if isinstance(error, PendingActionNotFoundError):
+        return web.json_response(
+            data={"detail": str(error)},
+            status=HTTPStatus.NOT_FOUND,
+            headers=CORS_HEADERS,
+        )
+    if isinstance(error, PendingActionConflictError):
+        return web.json_response(
+            data={"detail": str(error)},
+            status=HTTPStatus.CONFLICT,
+            headers=CORS_HEADERS,
+        )
+
+    LOGGER.warning(
+        "AI pending action %s failed",
+        action_label,
+        extra={
+            "error_type": type(error).__name__,
+            "action_id": action_id,
+        },
+    )
+    return web.json_response(
+        data={"detail": ACTION_STORAGE_ERROR_MESSAGE},
+        status=HTTPStatus.INTERNAL_SERVER_ERROR,
         headers=CORS_HEADERS,
     )
 

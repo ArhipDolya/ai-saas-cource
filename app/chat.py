@@ -20,6 +20,14 @@ from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode, tools_condition
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.actions import (
+    InMemoryPendingActionStore,
+    PendingActionConflictError,
+    PendingActionNotFoundError,
+    PendingActionRecord,
+    PendingActionStore,
+    serialize_pending_action,
+)
 from app.ai import (
     FREE_GEMINI_MODELS,
     GeminiAnalysisError,
@@ -29,13 +37,17 @@ from app.ai import (
     request_gemini_contents,
     run_gemini_with_fallback,
 )
-from app.expenses import ExpenseService, TransactionValidationError
+from app.expenses import (
+    ExpenseService,
+    TransactionConflictError,
+    TransactionNotFoundError,
+    TransactionValidationError,
+)
 from app.prompts import build_project_chat_system_prompt
 from app.tools import (
-    build_readonly_finance_tools,
+    build_project_chat_tools,
     langchain_tools_to_gemini_declarations,
 )
-
 
 CHAT_THREAD_ID_MAX_LENGTH = 128  # Bounded client-generated thread identifier length.
 CHAT_MESSAGE_MAX_LENGTH = 2000  # Match frontend chat input limit to bound token cost.
@@ -69,15 +81,18 @@ class ProjectChatReply:
     thread_id: str
     answer: str
     model: str
+    pending_action: dict[str, object] | None = None
 
 
 class ChatGraphState(TypedDict):
     messages: Annotated[list[AnyMessage], add_messages]
+    thread_id: str
     system_prompt: str
     turn_human_message_id: str
     active_model: str
     reply_model: str
     tool_rounds: int
+    pending_action: dict[str, object] | None
     error_kind: str
     error_detail: str
 
@@ -133,25 +148,38 @@ def _parse_chat_message(raw_message: object) -> str:
 
 
 class ProjectChatService:
-    """Manage short-term memory and read-only tool calling in LangGraph."""
+    """Manage short-term memory, read-only tools, and draft action proposals in LangGraph."""
 
     def __init__(
         self,
         *,
         expense_service: ExpenseService,
+        pending_action_store: PendingActionStore | None = None,
         checkpointer: BaseCheckpointSaver | None = None,
         candidate_models: tuple[str, ...] = FREE_GEMINI_MODELS,
     ) -> None:
         self._expense_service = expense_service
+        self._pending_action_store: PendingActionStore = (
+            pending_action_store or InMemoryPendingActionStore()
+        )
         self._checkpointer: BaseCheckpointSaver = checkpointer or InMemorySaver()
         self._candidate_models = candidate_models
-        self._tools: list[BaseTool] = build_readonly_finance_tools(
+        self._tools: list[BaseTool] = build_project_chat_tools(
             expense_service=expense_service,
+            pending_action_store=self._pending_action_store,
+            thread_id="",
         )
         self._tool_declarations = langchain_tools_to_gemini_declarations(self._tools)
         self._tool_node = ToolNode(
             self._tools,
-            handle_tool_errors=(TransactionValidationError, ValueError),
+            handle_tool_errors=(
+                TransactionValidationError,
+                TransactionNotFoundError,
+                TransactionConflictError,
+                PendingActionNotFoundError,
+                PendingActionConflictError,
+                ValueError,
+            ),
         )
 
         workflow: StateGraph[ChatGraphState] = StateGraph(ChatGraphState)
@@ -181,12 +209,17 @@ class ProjectChatService:
         """Expose registered tool names without allowing external mutation."""
         return tuple(current_tool.name for current_tool in self._tools)
 
+    @property
+    def pending_action_store(self) -> PendingActionStore:
+        """Expose the configured pending action store for API route handlers."""
+        return self._pending_action_store
+
     def answer_message(
         self,
         *,
         chat_input: ChatTurnInput,
     ) -> ProjectChatReply:
-        """Invoke LangGraph workflow with `thread_id` persistence and read-only tools."""
+        """Invoke LangGraph workflow with `thread_id` persistence and finance tools."""
         system_prompt = build_project_chat_system_prompt()
         turn_human_message_id = str(uuid4())
         config = _build_thread_config(thread_id=chat_input.thread_id)
@@ -198,11 +231,13 @@ class ProjectChatService:
                         content=chat_input.message,
                     ),
                 ],
+                "thread_id": chat_input.thread_id,
                 "system_prompt": system_prompt,
                 "turn_human_message_id": turn_human_message_id,
                 "active_model": "",
                 "reply_model": "",
                 "tool_rounds": 0,
+                "pending_action": None,
                 "error_kind": "",
                 "error_detail": "",
             },
@@ -214,6 +249,10 @@ class ProjectChatService:
         messages = result_state.get("messages", [])
         answer = _extract_latest_assistant_answer(messages)
         reply_model = str(result_state.get("reply_model", ""))
+        raw_pending_action = result_state.get("pending_action")
+        pending_action = (
+            dict(raw_pending_action) if isinstance(raw_pending_action, dict) else None
+        )
         LOGGER.info(
             "LangGraph AI chat reply generated",
             extra={
@@ -221,12 +260,14 @@ class ProjectChatService:
                 "thread_id": chat_input.thread_id,
                 "message_count": len(messages),
                 "tool_rounds": result_state.get("tool_rounds", 0),
+                "has_pending_action": pending_action is not None,
             },
         )
         return ProjectChatReply(
             thread_id=chat_input.thread_id,
             answer=answer,
             model=reply_model,
+            pending_action=pending_action,
         )
 
     def get_thread_messages(
@@ -335,11 +376,29 @@ class ProjectChatService:
         self,
         state: ChatGraphState,
     ) -> dict[str, object]:
+        created_actions: list[PendingActionRecord] = []
+        turn_tools = build_project_chat_tools(
+            expense_service=self._expense_service,
+            pending_action_store=self._pending_action_store,
+            thread_id=state.get("thread_id", ""),
+            on_action_created=created_actions.append,
+        )
+        turn_tool_node = ToolNode(
+            turn_tools,
+            handle_tool_errors=(
+                TransactionValidationError,
+                TransactionNotFoundError,
+                TransactionConflictError,
+                PendingActionNotFoundError,
+                PendingActionConflictError,
+                ValueError,
+            ),
+        )
         try:
-            tool_result = self._tool_node.invoke({"messages": state["messages"]})
+            tool_result = turn_tool_node.invoke({"messages": state["messages"]})
         except SQLAlchemyError as error:
             LOGGER.warning(
-                "Database error while executing read-only chat tool",
+                "Database error while executing chat tool",
                 extra={"error_type": type(error).__name__},
             )
             return _build_failed_turn_update(
@@ -349,8 +408,14 @@ class ProjectChatService:
                 error_detail=str(error),
             )
 
+        serialized_pending_action = (
+            serialize_pending_action(created_actions[-1])
+            if created_actions
+            else state.get("pending_action")
+        )
         return {
             "messages": tool_result["messages"],
+            "pending_action": serialized_pending_action,
             "error_kind": "",
             "error_detail": "",
         }
@@ -409,6 +474,7 @@ def _build_failed_turn_update(
     return {
         "messages": cleanup_messages,
         "reply_model": "",
+        "pending_action": None,
         "error_kind": error_kind,
         "error_detail": error_detail,
     }

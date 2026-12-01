@@ -1233,6 +1233,198 @@ body {
   cursor: not-allowed;
 }
 
+.ai-pending-action-block {
+  margin-top: 8px;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ai-pending-action-card {
+  background-color: #ffffff;
+  border: 1px solid #bfdbfe;
+  border-left: 4px solid #2563eb;
+  border-radius: 12px;
+  padding: 12px 13px;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ai-pending-status-confirmed .ai-pending-action-card {
+  border-color: #bbf7d0;
+  border-left-color: #16a34a;
+  background-color: #f0fdf4;
+}
+
+.ai-pending-status-cancelled .ai-pending-action-card {
+  border-color: #e2e8f0;
+  border-left-color: #94a3b8;
+  background-color: #f8fafc;
+}
+
+.ai-pending-action-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid #e2e8f0;
+}
+
+.ai-pending-action-title {
+  font-size: 12px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #1e3a8a;
+}
+
+.ai-pending-status-confirmed .ai-pending-action-title {
+  color: #166534;
+}
+
+.ai-pending-status-cancelled .ai-pending-action-title {
+  color: #475569;
+}
+
+.ai-pending-status-pill {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+
+.ai-pending-pill-pending {
+  background-color: #eff6ff;
+  color: #1d4ed8;
+}
+
+.ai-pending-pill-confirmed {
+  background-color: #dcfce7;
+  color: #15803d;
+}
+
+.ai-pending-pill-cancelled {
+  background-color: #e2e8f0;
+  color: #475569;
+}
+
+.ai-pending-action-rows {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ai-pending-action-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+  line-height: 1.35;
+}
+
+.ai-pending-action-row dt {
+  margin: 0;
+  color: #64748b;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.ai-pending-action-row dd {
+  margin: 0;
+  color: #0f172a;
+  font-weight: 600;
+  text-align: right;
+  word-break: break-word;
+}
+
+.ai-pending-type-expense {
+  color: #b91c1c;
+}
+
+.ai-pending-type-income {
+  color: #15803d;
+}
+
+.ai-pending-type-update {
+  color: #1d4ed8;
+}
+
+.ai-pending-amount {
+  font-weight: 700;
+}
+
+.ai-pending-category-pill {
+  display: inline-block;
+  background-color: #f1f5f9;
+  color: #334155;
+  border: 1px solid #cbd5e1;
+  border-radius: 999px;
+  padding: 1px 8px;
+  font-size: 12px;
+}
+
+.ai-pending-category-pill-new {
+  background-color: #dbeafe;
+  color: #1e40af;
+  border-color: #93c5fd;
+}
+
+.ai-pending-action-buttons {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ai-action-confirm-button,
+.ai-action-cancel-button {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-radius: 8px;
+  padding: 8px 12px;
+  font-size: 13px;
+  font-weight: 700;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.ai-action-confirm-button {
+  background-color: #16a34a;
+  color: #ffffff;
+  border: none;
+}
+
+.ai-action-confirm-button:hover:not(:disabled) {
+  background-color: #15803d;
+}
+
+.ai-action-cancel-button {
+  background-color: #ffffff;
+  color: #334155;
+  border: 1px solid #cbd5e1;
+}
+
+.ai-action-cancel-button:hover:not(:disabled) {
+  background-color: #fef2f2;
+  color: #b91c1c;
+  border-color: #fecaca;
+}
+
+.ai-action-confirm-button:disabled,
+.ai-action-cancel-button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
 @media (max-width: 900px) {
   .admin-layout {
     grid-template-columns: 1fr;

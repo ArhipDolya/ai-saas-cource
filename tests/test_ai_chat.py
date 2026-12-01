@@ -231,7 +231,14 @@ class LangGraphChatAndToolsTests(unittest.TestCase):
         )
         self.assertEqual(
             first_service_instance.tool_names,
-            ("get_transactions_summary", "get_category_totals", "get_top_expenses"),
+            (
+                "get_transactions_summary",
+                "get_category_totals",
+                "get_top_expenses",
+                "find_transactions",
+                "propose_create_transaction",
+                "propose_update_category",
+            ),
         )
         captured_calls: list[dict[str, object]] = []
 
@@ -315,7 +322,14 @@ class LangGraphChatAndToolsTests(unittest.TestCase):
         assert isinstance(sent_tools, list)
         self.assertEqual(
             [item["name"] for item in sent_tools],
-            ["get_transactions_summary", "get_category_totals", "get_top_expenses"],
+            [
+                "get_transactions_summary",
+                "get_category_totals",
+                "get_top_expenses",
+                "find_transactions",
+                "propose_create_transaction",
+                "propose_update_category",
+            ],
         )
 
     def test_langgraph_tool_node_executes_tools_preserves_thought_signature_and_recovers_from_bad_args(

@@ -5,13 +5,15 @@ from dotenv import load_dotenv
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 from sqlalchemy import create_engine, inspect, text
-from sqlalchemy.engine import URL, Engine, make_url
+from sqlalchemy.engine import URL, Connection, Engine, Inspector, make_url
 from sqlalchemy.engine.interfaces import ReflectedForeignKeyConstraint
 from sqlalchemy.exc import ArgumentError
 from sqlalchemy.schema import AddConstraint
 
 from app.models import (
+    AI_PENDING_ACTIONS,
     CATEGORIES,
+    CATEGORY_NAME_MAX_LENGTH,
     CATEGORY_OWNER_FOREIGN_KEY,
     CATEGORY_OWNER_UNIQUE,
     DATABASE_SCHEMA,
@@ -20,7 +22,6 @@ from app.models import (
     METADATA,
     TRANSACTIONS,
 )
-
 
 ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
 DATABASE_URL_VARIABLE = "DATABASE_URL"
@@ -157,6 +158,57 @@ def initialize_database(engine: Engine) -> None:
                 text(
                     "ALTER TABLE public.incomes "
                     "ADD COLUMN IF NOT EXISTS description VARCHAR(255)",
+                ),
+            )
+
+        _migrate_pending_actions_table(
+            connection=connection,
+            inspector=inspector,
+        )
+
+
+def _migrate_pending_actions_table(
+    *,
+    connection: Connection,
+    inspector: Inspector,
+) -> None:
+    """Idempotently add update-category columns and relax nullable draft fields."""
+    columns_by_name = {
+        str(column["name"]): column
+        for column in inspector.get_columns(
+            table_name=AI_PENDING_ACTIONS.name,
+            schema=DATABASE_SCHEMA,
+        )
+    }
+    if "target_transaction_id" not in columns_by_name:
+        connection.execute(
+            text(
+                f"ALTER TABLE {DATABASE_SCHEMA}.{AI_PENDING_ACTIONS.name} "
+                "ADD COLUMN IF NOT EXISTS target_transaction_id BIGINT",
+            ),
+        )
+    if "old_category_name" not in columns_by_name:
+        connection.execute(
+            text(
+                f"ALTER TABLE {DATABASE_SCHEMA}.{AI_PENDING_ACTIONS.name} "
+                f"ADD COLUMN IF NOT EXISTS old_category_name VARCHAR({CATEGORY_NAME_MAX_LENGTH})",
+            ),
+        )
+    if "new_category_name" not in columns_by_name:
+        connection.execute(
+            text(
+                f"ALTER TABLE {DATABASE_SCHEMA}.{AI_PENDING_ACTIONS.name} "
+                f"ADD COLUMN IF NOT EXISTS new_category_name VARCHAR({CATEGORY_NAME_MAX_LENGTH})",
+            ),
+        )
+
+    for nullable_column in ("amount", "category_name", "transaction_date"):
+        column_meta = columns_by_name.get(nullable_column)
+        if column_meta is not None and not column_meta.get("nullable", True):
+            connection.execute(
+                text(
+                    f"ALTER TABLE {DATABASE_SCHEMA}.{AI_PENDING_ACTIONS.name} "
+                    f"ALTER COLUMN {nullable_column} DROP NOT NULL",
                 ),
             )
 

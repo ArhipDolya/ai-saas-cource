@@ -10,6 +10,7 @@ from dotenv import load_dotenv
 from langgraph.checkpoint.postgres import PostgresSaver
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.actions import PostgresPendingActionStore
 from app.ai import TransactionAnalysisService
 from app.api import resolve_api_address, start_api_server
 from app.auth import AdminAuthConfigError, AdminAuthService, load_admin_password
@@ -22,7 +23,6 @@ from app.database import (
     initialize_database,
 )
 from app.expenses import ExpenseService, ExpenseValidationError, parse_expense
-
 
 BOT_TOKEN_VARIABLE = "BOT_TOKEN"
 START_GREETING = "Привіт! Бот працює 👋"
@@ -91,6 +91,7 @@ async def main() -> None:
     try:
         await asyncio.to_thread(initialize_database, engine=engine)
         expense_service = ExpenseService(engine)
+        pending_action_store = PostgresPendingActionStore(engine)
         analysis_service = TransactionAnalysisService()
         api_host, api_port = resolve_api_address()
         with create_langgraph_postgres_pool() as langgraph_pool:
@@ -98,6 +99,7 @@ async def main() -> None:
             await asyncio.to_thread(checkpointer.setup)
             chat_service = ProjectChatService(
                 expense_service=expense_service,
+                pending_action_store=pending_action_store,
                 checkpointer=checkpointer,
             )
             api_runner = await start_api_server(
@@ -105,6 +107,7 @@ async def main() -> None:
                 auth_service=auth_service,
                 analysis_service=analysis_service,
                 chat_service=chat_service,
+                pending_action_store=pending_action_store,
                 host=api_host,
                 port=api_port,
             )

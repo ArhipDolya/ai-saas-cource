@@ -2,6 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  ACTION_DECISION_CANCEL,
+  ACTION_DECISION_CONFIRM,
+  ACTION_ENDPOINT_UNAVAILABLE_ERROR,
+  ACTION_STATUS_CANCELLED,
+  ACTION_STATUS_CONFIRMED,
+  ACTION_STATUS_PENDING,
   CHAT_ENDPOINT_UNAVAILABLE_ERROR,
   CHAT_MAX_MESSAGE_LENGTH,
   CHAT_ROLE_ASSISTANT,
@@ -9,12 +15,17 @@ import {
   CHAT_STORAGE_KEY,
   DEFAULT_CHAT_ERROR,
   appendChatMessage,
+  buildActionDecisionEndpoint,
+  buildActionDecisionPayload,
   buildChatRequestPayload,
   extractChatErrorMessage,
   extractChatReplyText,
+  extractPendingAction,
   generateThreadId,
   loadChatState,
+  normalizePendingAction,
   resetChatThread,
+  resolvePendingActionInState,
   saveChatState,
   validateChatDraft,
 } from "./aiChatState.js";
@@ -288,4 +299,226 @@ test("defensive validation rejects invalid payloads, roles, empty messages, and 
 
   const networkError = extractChatErrorMessage({ status: 0, responseBody: null });
   assert.equal(networkError, DEFAULT_CHAT_ERROR);
+});
+
+test("pending action invariant 1 & 2: normalizes valid drafts, persists across reloads, and rejects invalid drafts", () => {
+  assert.equal(extractPendingAction(null), null);
+  assert.equal(normalizePendingAction(null), null);
+  assert.equal(
+    normalizePendingAction({ transaction_type: "transfer", amount: 100, category_name: "Їжа" }),
+    null,
+  );
+  assert.equal(
+    normalizePendingAction({ transaction_type: "expense", amount: 0, category_name: "Транспорт" }),
+    null,
+  );
+  assert.equal(
+    normalizePendingAction({ transaction_type: "expense", amount: -10, category_name: "Транспорт" }),
+    null,
+  );
+  assert.equal(
+    normalizePendingAction({ transaction_type: "expense", amount: 450, category_name: "   " }),
+    null,
+  );
+
+  const extracted = extractPendingAction({
+    answer: "Підготував чернетку",
+    thread_id: "t-pending",
+    pending_action: {
+      action_id: "act-450",
+      transaction_type: "expense",
+      amount: 450,
+      category_name: "Транспорт",
+      date: "сьогодні",
+      description: "таксі",
+    },
+  });
+  assert.deepEqual(extracted, {
+    actionId: "act-450",
+    actionType: "create_transaction",
+    transactionType: "expense",
+    amount: 450,
+    categoryName: "Транспорт",
+    date: "сьогодні",
+    description: "таксі",
+    status: ACTION_STATUS_PENDING,
+  });
+
+  const derivedFromActionType = normalizePendingAction({
+    id: "act-inc",
+    action_type: "create_income",
+    amount: "1500.5",
+    category: "Фріланс",
+  });
+  assert.equal(derivedFromActionType.actionId, "act-inc");
+  assert.equal(derivedFromActionType.transactionType, "income");
+  assert.equal(derivedFromActionType.amount, 1500.5);
+  assert.equal(derivedFromActionType.categoryName, "Фріланс");
+  assert.equal(derivedFromActionType.date, "сьогодні");
+  assert.equal(derivedFromActionType.description, null);
+
+  let seq = 0;
+  const createId = () => `id-${++seq}`;
+  const storage = createMemoryStorage();
+  const stateWithAction = appendChatMessage({
+    state: { threadId: "t-pending", messages: [] },
+    role: CHAT_ROLE_ASSISTANT,
+    content: "Перевірте дію",
+    pendingAction: extracted,
+    createIdFn: createId,
+    nowIsoFn: () => "2026-12-01T18:00:00.000Z",
+  });
+  saveChatState({ storage, state: stateWithAction });
+
+  const reloaded = loadChatState({ storage, generateIdFn: createId });
+  assert.equal(reloaded.messages.length, 1);
+  assert.deepEqual(reloaded.messages[0].pendingAction, extracted);
+});
+
+test("pending action invariant 3 & 4: decision payload and single-transition state resolution + 404 action error", () => {
+  const confirmPayload = buildActionDecisionPayload({
+    threadId: "  t-1  ",
+    actionId: "  act-1  ",
+    decision: ACTION_DECISION_CONFIRM,
+  });
+  assert.deepEqual(confirmPayload, {
+    thread_id: "t-1",
+    action_id: "act-1",
+    decision: "confirm",
+  });
+
+  assert.throws(
+    () => buildActionDecisionPayload({ threadId: "", actionId: "act-1", decision: ACTION_DECISION_CONFIRM }),
+    /thread_id/,
+  );
+  assert.throws(
+    () => buildActionDecisionPayload({ threadId: "t-1", actionId: "  ", decision: ACTION_DECISION_CONFIRM }),
+    /ідентифікатор/,
+  );
+  assert.throws(
+    () => buildActionDecisionPayload({ threadId: "t-1", actionId: "act-1", decision: "delete" }),
+    /Неприпустиме рішення/,
+  );
+
+  const pendingState = {
+    threadId: "t-1",
+    messages: [
+      {
+        id: "m1",
+        role: CHAT_ROLE_ASSISTANT,
+        content: "Запропонована дія",
+        createdAt: "2026-12-01T18:00:00.000Z",
+        pendingAction: {
+          actionId: "act-1",
+          actionType: "create_transaction",
+          transactionType: "expense",
+          amount: 450,
+          categoryName: "Транспорт",
+          date: "сьогодні",
+          description: "таксі",
+          status: ACTION_STATUS_PENDING,
+        },
+      },
+    ],
+  };
+
+  assert.throws(
+    () => resolvePendingActionInState({ state: pendingState, actionId: "act-1", nextStatus: ACTION_STATUS_PENDING }),
+    /статус/,
+  );
+
+  const confirmedState = resolvePendingActionInState({
+    state: pendingState,
+    actionId: "act-1",
+    nextStatus: ACTION_STATUS_CONFIRMED,
+  });
+  assert.equal(confirmedState.messages[0].pendingAction.status, ACTION_STATUS_CONFIRMED);
+
+  // Trying to cancel an already confirmed action must be a no-op (single transition only).
+  const afterSecondAttempt = resolvePendingActionInState({
+    state: confirmedState,
+    actionId: "act-1",
+    nextStatus: ACTION_STATUS_CANCELLED,
+  });
+  assert.equal(afterSecondAttempt.messages[0].pendingAction.status, ACTION_STATUS_CONFIRMED);
+
+  const actionNotFound = extractChatErrorMessage({
+    status: 404,
+    responseBody: null,
+    notFoundMessage: ACTION_ENDPOINT_UNAVAILABLE_ERROR,
+  });
+  assert.equal(actionNotFound, ACTION_ENDPOINT_UNAVAILABLE_ERROR);
+
+  const derivedFromExpenseActionType = normalizePendingAction({
+    action_type: "create_expense",
+    amount: 75,
+    category: "Транспорт",
+  });
+  assert.equal(derivedFromExpenseActionType.transactionType, "expense");
+  assert.equal(resolvePendingActionInState({ state: null, actionId: "x", nextStatus: ACTION_STATUS_CONFIRMED }), null);
+
+  const cancelledPayload = buildActionDecisionPayload({
+    threadId: "t-1",
+    actionId: "act-2",
+    decision: ACTION_DECISION_CANCEL,
+  });
+  assert.equal(cancelledPayload.decision, "cancel");
+
+  const confirmWithActionPayload = buildActionDecisionPayload({
+    threadId: "t-1",
+    actionId: "act-1",
+    decision: ACTION_DECISION_CONFIRM,
+    pendingAction: confirmedState.messages[0].pendingAction,
+  });
+  assert.deepEqual(confirmWithActionPayload, {
+    thread_id: "t-1",
+    action_id: "act-1",
+    decision: "confirm",
+    transaction_type: "expense",
+    amount: 450,
+    category_name: "Транспорт",
+    date: "сьогодні",
+    description: "таксі",
+  });
+
+  const cancelWithActionPayload = buildActionDecisionPayload({
+    threadId: "t-1",
+    actionId: "act-1",
+    decision: ACTION_DECISION_CANCEL,
+    pendingAction: confirmedState.messages[0].pendingAction,
+  });
+  assert.deepEqual(cancelWithActionPayload, {
+    thread_id: "t-1",
+    action_id: "act-1",
+    decision: "cancel",
+  });
+
+  assert.equal(
+    buildActionDecisionEndpoint({
+      actionsBaseEndpoint: "http://localhost:8000/api/ai/actions/",
+      actionId: " act/1 ",
+      decision: ACTION_DECISION_CONFIRM,
+    }),
+    "http://localhost:8000/api/ai/actions/act%2F1/confirm",
+  );
+  assert.equal(
+    buildActionDecisionEndpoint({
+      actionsBaseEndpoint: "http://localhost:8000/api/ai/actions",
+      actionId: "act_99",
+      decision: ACTION_DECISION_CANCEL,
+    }),
+    "http://localhost:8000/api/ai/actions/act_99/cancel",
+  );
+  assert.throws(
+    () => buildActionDecisionEndpoint({ actionsBaseEndpoint: "  ", actionId: "act-1", decision: ACTION_DECISION_CONFIRM }),
+    /URL/,
+  );
+  assert.throws(
+    () => buildActionDecisionEndpoint({ actionsBaseEndpoint: "/api/ai/actions", actionId: "", decision: ACTION_DECISION_CONFIRM }),
+    /ідентифікатор/,
+  );
+  assert.throws(
+    () => buildActionDecisionEndpoint({ actionsBaseEndpoint: "/api/ai/actions", actionId: "act-1", decision: "approve" }),
+    /Неприпустиме рішення/,
+  );
 });

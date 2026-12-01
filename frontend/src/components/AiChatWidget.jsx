@@ -1,15 +1,26 @@
 import { useEffect, useRef, useState } from "react";
+import PendingActionCard from "./PendingActionCard.jsx";
 import {
+  ACTION_DECISION_CANCEL,
+  ACTION_DECISION_CONFIRM,
+  ACTION_ENDPOINT_UNAVAILABLE_ERROR,
+  ACTION_STATUS_CANCELLED,
+  ACTION_STATUS_CONFIRMED,
+  ACTION_STATUS_PENDING,
   CHAT_MAX_MESSAGE_LENGTH,
   CHAT_ROLE_ASSISTANT,
   CHAT_ROLE_USER,
   HTTP_STATUS_UNAUTHORIZED,
   appendChatMessage,
+  buildActionDecisionEndpoint,
+  buildActionDecisionPayload,
   buildChatRequestPayload,
   extractChatErrorMessage,
   extractChatReplyText,
+  extractPendingAction,
   loadChatState,
   resetChatThread,
+  resolvePendingActionInState,
   saveChatState,
   validateChatDraft,
 } from "../utils/aiChatState.js";
@@ -37,13 +48,16 @@ function formatShortThreadId(threadId) {
 
 export default function AiChatWidget({
   chatEndpoint,
+  actionsBaseEndpoint,
   authToken,
   onUnauthorized,
+  onTransactionCreated,
 }) {
   const [chatState, setChatState] = useState(() => loadChatState());
   const [isOpen, setIsOpen] = useState(true);
   const [draftText, setDraftText] = useState("");
   const [isSending, setIsSending] = useState(false);
+  const [resolvingAction, setResolvingAction] = useState(null);
   const [chatError, setChatError] = useState(null);
   const [lastFailedMessage, setLastFailedMessage] = useState(null);
 
@@ -71,7 +85,7 @@ export default function AiChatWidget({
     if (isOpen && messagesEndRef.current) {
       messagesEndRef.current.scrollIntoView({ behavior: "smooth" });
     }
-  }, [chatState.messages, isSending, isOpen]);
+  }, [chatState.messages, isSending, resolvingAction, isOpen]);
 
   async function sendChatRequest({
     messageText,
@@ -79,7 +93,7 @@ export default function AiChatWidget({
   }) {
     const validation = validateChatDraft({
       draftText: messageText,
-      isSending: isSendingRef.current || isSending,
+      isSending: isSendingRef.current || isSending || resolvingAction !== null,
     });
     if (!validation.isValid) {
       setChatError(validation.error);
@@ -142,6 +156,7 @@ export default function AiChatWidget({
       }
 
       const replyText = extractChatReplyText(responseBody);
+      const pendingAction = extractPendingAction(responseBody);
       const nextThreadId =
         typeof responseBody?.thread_id === "string"
           ? responseBody.thread_id
@@ -153,6 +168,7 @@ export default function AiChatWidget({
             state: prevState,
             role: CHAT_ROLE_ASSISTANT,
             content: replyText,
+            pendingAction,
             nextThreadId,
           }),
         );
@@ -181,6 +197,130 @@ export default function AiChatWidget({
     }
   }
 
+  async function handlePendingActionDecision({
+    pendingAction,
+    decision,
+  }) {
+    const isBusyNow =
+      isSendingRef.current || isSending || resolvingAction !== null;
+    if (
+      isBusyNow ||
+      !pendingAction ||
+      pendingAction.status !== ACTION_STATUS_PENDING
+    ) {
+      return;
+    }
+
+    isSendingRef.current = true;
+    setResolvingAction({
+      actionId: pendingAction.actionId,
+      decision,
+    });
+    setChatError(null);
+    setLastFailedMessage(null);
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    try {
+      const targetEndpoint = buildActionDecisionEndpoint({
+        actionsBaseEndpoint,
+        actionId: pendingAction.actionId,
+        decision,
+      });
+      const decisionPayload = buildActionDecisionPayload({
+        threadId: chatState.threadId,
+        actionId: pendingAction.actionId,
+        decision,
+        pendingAction,
+      });
+
+      const response = await fetch(targetEndpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify(decisionPayload),
+        signal: controller.signal,
+      });
+
+      if (response.status === HTTP_STATUS_UNAUTHORIZED) {
+        if (onUnauthorized) {
+          onUnauthorized();
+        }
+        return;
+      }
+
+      const responseBody = await response.json().catch(() => null);
+      if (!response.ok) {
+        throw new Error(
+          extractChatErrorMessage({
+            status: response.status,
+            responseBody,
+            notFoundMessage: ACTION_ENDPOINT_UNAVAILABLE_ERROR,
+          }),
+        );
+      }
+
+      const nextStatus =
+        decision === ACTION_DECISION_CONFIRM
+          ? ACTION_STATUS_CONFIRMED
+          : ACTION_STATUS_CANCELLED;
+      const optionalReply =
+        responseBody &&
+        typeof responseBody === "object" &&
+        typeof responseBody.answer === "string" &&
+        responseBody.answer.trim().length > 0
+          ? responseBody.answer.trim()
+          : "";
+      const nextThreadId =
+        typeof responseBody?.thread_id === "string"
+          ? responseBody.thread_id
+          : "";
+
+      if (isMountedRef.current) {
+        setChatState((prevState) => {
+          const updatedState = resolvePendingActionInState({
+            state: prevState,
+            actionId: pendingAction.actionId,
+            nextStatus,
+          });
+          if (!optionalReply) {
+            return updatedState;
+          }
+          return appendChatMessage({
+            state: updatedState,
+            role: CHAT_ROLE_ASSISTANT,
+            content: optionalReply,
+            nextThreadId,
+          });
+        });
+
+        if (decision === ACTION_DECISION_CONFIRM && onTransactionCreated) {
+          await onTransactionCreated();
+        }
+      }
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") {
+        return;
+      }
+      if (isMountedRef.current) {
+        const message =
+          error instanceof Error && error.message
+            ? error.message
+            : extractChatErrorMessage({});
+        setChatError(message);
+      }
+    } finally {
+      abortControllerRef.current = null;
+      isSendingRef.current = false;
+      if (isMountedRef.current) {
+        setResolvingAction(null);
+      }
+    }
+  }
+
   function handleFormSubmit(event) {
     event.preventDefault();
     void sendChatRequest({
@@ -195,7 +335,7 @@ export default function AiChatWidget({
     }
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
-      if (!isSending && draftText.trim()) {
+      if (!isBusy && draftText.trim()) {
         void sendChatRequest({
           messageText: draftText,
           shouldAppendUserMessage: true,
@@ -205,7 +345,7 @@ export default function AiChatWidget({
   }
 
   function handleRetryFailedMessage() {
-    if (!lastFailedMessage || isSending) {
+    if (!lastFailedMessage || isBusy) {
       return;
     }
     void sendChatRequest({
@@ -215,7 +355,7 @@ export default function AiChatWidget({
   }
 
   function handleStartNewChat() {
-    if (isSending) {
+    if (isBusy) {
       return;
     }
     const nextState = resetChatThread();
@@ -226,8 +366,9 @@ export default function AiChatWidget({
     inputRef.current?.focus();
   }
 
+  const isBusy = isSending || resolvingAction !== null;
   const trimmedLength = draftText.trim().length;
-  const canSubmit = !isSending && trimmedLength > 0;
+  const canSubmit = !isBusy && trimmedLength > 0;
 
   if (!isOpen) {
     return (
@@ -276,7 +417,7 @@ export default function AiChatWidget({
             type="button"
             className="ai-chat-icon-button"
             onClick={handleStartNewChat}
-            disabled={isSending}
+            disabled={isBusy}
             title="Почати новий чат з новим thread_id"
           >
             Новий чат
@@ -315,6 +456,11 @@ export default function AiChatWidget({
 
         {chatState.messages.map((message) => {
           const isUserMessage = message.role === CHAT_ROLE_USER;
+          const pendingAction = message.pendingAction || null;
+          const isThisActionBusy =
+            pendingAction !== null &&
+            resolvingAction !== null &&
+            resolvingAction.actionId === pendingAction.actionId;
           return (
             <div
               key={message.id}
@@ -327,6 +473,27 @@ export default function AiChatWidget({
                 <span>{formatMessageTime(message.createdAt)}</span>
               </div>
               <div className="ai-chat-bubble">{message.content}</div>
+              {pendingAction && (
+                <PendingActionCard
+                  pendingAction={pendingAction}
+                  isBusy={isBusy}
+                  resolvingDecision={
+                    isThisActionBusy ? resolvingAction.decision : null
+                  }
+                  onConfirm={(action) =>
+                    void handlePendingActionDecision({
+                      pendingAction: action,
+                      decision: ACTION_DECISION_CONFIRM,
+                    })
+                  }
+                  onCancel={(action) =>
+                    void handlePendingActionDecision({
+                      pendingAction: action,
+                      decision: ACTION_DECISION_CANCEL,
+                    })
+                  }
+                />
+              )}
             </div>
           );
         })}
@@ -362,7 +529,7 @@ export default function AiChatWidget({
                 type="button"
                 className="ai-chat-retry-button"
                 onClick={handleRetryFailedMessage}
-                disabled={isSending}
+                disabled={isBusy}
               >
                 Повторити
               </button>
@@ -392,11 +559,13 @@ export default function AiChatWidget({
             placeholder={
               isSending
                 ? "Очікуємо відповідь від Gemini..."
-                : "Напишіть повідомлення про проєкт..."
+                : resolvingAction !== null
+                  ? "Обробляємо обрану дію..."
+                  : "Напишіть повідомлення про проєкт..."
             }
             aria-label="Повідомлення для AI-асистента"
             value={draftText}
-            disabled={isSending}
+            disabled={isBusy}
             onKeyDown={handleTextareaKeyDown}
             onChange={(event) => {
               if (chatError) {
@@ -407,8 +576,8 @@ export default function AiChatWidget({
           />
           <div className="ai-chat-form-footer">
             <span className="ai-chat-hint">
-              {isSending
-                ? "Ввід заблоковано до отримання відповіді"
+              {isBusy
+                ? "Ввід заблоковано до завершення запиту"
                 : `Enter - надіслати (${trimmedLength}/${CHAT_MAX_MESSAGE_LENGTH})`}
             </span>
             <button

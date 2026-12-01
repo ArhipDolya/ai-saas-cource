@@ -14,7 +14,6 @@ from sqlalchemy import (
     func,
 )
 
-
 CATEGORY_NAME_MAX_LENGTH = 100
 TRANSACTION_TYPE_MAX_LENGTH = 10
 DESCRIPTION_MAX_LENGTH = 255
@@ -114,4 +113,78 @@ INCOMES = Table(
     Column("created_at", DateTime, nullable=False, server_default=func.now()),
     CheckConstraint("amount > 0", name="incomes_amount_positive"),
     INCOME_CATEGORY_OWNER_FOREIGN_KEY,
+)
+
+ACTION_ID_MAX_LENGTH = 64
+THREAD_ID_MAX_LENGTH = 128
+ACTION_TYPE_MAX_LENGTH = 64
+ACTION_STATUS_MAX_LENGTH = 24
+ACTION_DATE_MAX_LENGTH = 32
+
+ACTION_TYPE_CREATE_TRANSACTION = "create_transaction"
+ACTION_TYPE_UPDATE_CATEGORY = "update_category"
+ACTION_STATUS_PENDING = "pending"
+ACTION_STATUS_CONFIRMED = "confirmed"
+ACTION_STATUS_CANCELLED = "cancelled"
+
+ALLOWED_ACTION_TYPES = frozenset(
+    {
+        ACTION_TYPE_CREATE_TRANSACTION,
+        ACTION_TYPE_UPDATE_CATEGORY,
+    },
+)
+
+ALLOWED_ACTION_STATUSES = frozenset(
+    {
+        ACTION_STATUS_PENDING,
+        ACTION_STATUS_CONFIRMED,
+        ACTION_STATUS_CANCELLED,
+    },
+)
+
+AI_PENDING_ACTIONS = Table(
+    "ai_pending_actions",
+    METADATA,
+    Column("action_id", String(ACTION_ID_MAX_LENGTH), primary_key=True),
+    Column(
+        "thread_id",
+        String(THREAD_ID_MAX_LENGTH),
+        nullable=False,
+        index=True,
+    ),
+    Column("action_type", String(ACTION_TYPE_MAX_LENGTH), nullable=False),
+    Column(
+        "status",
+        String(ACTION_STATUS_MAX_LENGTH),
+        nullable=False,
+        index=True,
+        server_default=ACTION_STATUS_PENDING,
+    ),
+    Column("transaction_type", String(TRANSACTION_TYPE_MAX_LENGTH), nullable=False),
+    Column(
+        "amount",
+        Numeric(precision=AMOUNT_PRECISION, scale=AMOUNT_SCALE),
+        nullable=True,
+    ),
+    Column("category_name", String(CATEGORY_NAME_MAX_LENGTH), nullable=True),
+    Column("target_transaction_id", BigInteger, nullable=True),
+    Column("old_category_name", String(CATEGORY_NAME_MAX_LENGTH), nullable=True),
+    Column("new_category_name", String(CATEGORY_NAME_MAX_LENGTH), nullable=True),
+    Column("description", String(DESCRIPTION_MAX_LENGTH), nullable=True),
+    Column("transaction_date", String(ACTION_DATE_MAX_LENGTH), nullable=True),
+    Column("created_transaction_id", BigInteger, nullable=True),
+    Column("created_at", DateTime, nullable=False, server_default=func.now()),
+    Column("resolved_at", DateTime, nullable=True),
+    CheckConstraint(
+        "amount IS NULL OR amount > 0",
+        name="ai_pending_actions_amount_positive",
+    ),
+    CheckConstraint(
+        f"transaction_type IN ('{EXPENSE_TRANSACTION_TYPE}', '{INCOME_TRANSACTION_TYPE}')",
+        name="ai_pending_actions_type_valid",
+    ),
+    CheckConstraint(
+        f"status IN ('{ACTION_STATUS_PENDING}', '{ACTION_STATUS_CONFIRMED}', '{ACTION_STATUS_CANCELLED}')",
+        name="ai_pending_actions_status_valid",
+    ),
 )

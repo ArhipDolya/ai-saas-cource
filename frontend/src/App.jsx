@@ -10,6 +10,7 @@ const SUMMARY_ENDPOINT = `${API_BASE_URL}/api/summary`;
 const TRANSACTIONS_ENDPOINT = `${API_BASE_URL}/api/transactions`;
 const AI_ANALYZE_ENDPOINT = `${API_BASE_URL}/api/ai/analyze-transactions`;
 const AI_CHAT_ENDPOINT = `${API_BASE_URL}/api/ai/chat`;
+const AI_ACTIONS_BASE_ENDPOINT = `${API_BASE_URL}/api/ai/actions`;
 const AUTH_TOKEN_STORAGE_KEY = "finance_admin_token";
 const FILTER_ALL = "all";
 const FILTER_INCOME = "income";
@@ -619,8 +620,10 @@ export default function App() {
 
       <AiChatWidget
         chatEndpoint={AI_CHAT_ENDPOINT}
+        actionsBaseEndpoint={AI_ACTIONS_BASE_ENDPOINT}
         authToken={authToken}
         onUnauthorized={handleUnauthorized}
+        onTransactionCreated={refreshDashboardData}
       />
     </div>
   );
