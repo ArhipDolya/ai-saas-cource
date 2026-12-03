@@ -3,6 +3,7 @@ import json
 import logging
 import os
 from http import HTTPMethod, HTTPStatus
+from pathlib import Path
 from typing import Any
 
 import psycopg
@@ -63,10 +64,25 @@ AI_ANALYZE_TRANSACTIONS_PATH = "/api/ai/analyze-transactions"
 AI_CHAT_PATH = "/api/ai/chat"
 AI_ACTION_CONFIRM_PATH = "/api/ai/actions/{action_id}/confirm"
 AI_ACTION_CANCEL_PATH = "/api/ai/actions/{action_id}/cancel"
-DEFAULT_API_HOST = "0.0.0.0"  # Bind all interfaces for local and Docker access
-DEFAULT_API_PORT = 8000  # Default HTTP port for backend API
+HEALTH_PATH = "/health"
+ROOT_PATH = "/"
+SPA_FALLBACK_PATH = "/{tail:.*}"
+API_ROOT_PATH = "/api"
+API_PATH_PREFIX = "/api/"
+ASSETS_PATH_PREFIX = "assets/"
+DEFAULT_API_HOST = (
+    "0.0.0.0"  # Bind all interfaces for local, Docker, and Render access.
+)
+DEFAULT_API_PORT = 8000  # Default HTTP port when neither API_PORT nor PORT is set.
 API_HOST_VARIABLE = "API_HOST"
 API_PORT_VARIABLE = "API_PORT"
+RENDER_PORT_VARIABLE = "PORT"  # Render injects the public HTTP port via PORT.
+MIN_TCP_PORT = 1
+MAX_TCP_PORT = 65535
+FRONTEND_DIST_VARIABLE = "FRONTEND_DIST_DIR"
+DEFAULT_FRONTEND_DIST_DIR = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+INDEX_HTML_FILENAME = "index.html"
+SPA_HTML_HEADERS = {"Cache-Control": "no-cache"}
 CORS_HEADERS = {
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
@@ -104,7 +120,11 @@ CHAT_SERVICE_KEY: web.AppKey[ProjectChatService] = web.AppKey(
 PENDING_ACTION_STORE_KEY: web.AppKey[Any] = web.AppKey(
     "pending_action_store",
 )
-PUBLIC_PATHS = frozenset({AUTH_LOGIN_PATH})
+HAS_FRONTEND_SPA_KEY: web.AppKey[bool] = web.AppKey(
+    "has_frontend_spa",
+    bool,
+)
+PUBLIC_PATHS = frozenset({AUTH_LOGIN_PATH, HEALTH_PATH})
 LOGGER = logging.getLogger(__name__)
 
 
@@ -115,6 +135,7 @@ async def start_api_server(
     analysis_service: TransactionAnalysisService | None = None,
     chat_service: ProjectChatService | None = None,
     pending_action_store: PendingActionStore | None = None,
+    frontend_dist_dir: Path | None = None,
     host: str = DEFAULT_API_HOST,
     port: int = DEFAULT_API_PORT,
 ) -> web.AppRunner:
@@ -124,6 +145,7 @@ async def start_api_server(
         analysis_service=analysis_service,
         chat_service=chat_service,
         pending_action_store=pending_action_store,
+        frontend_dist_dir=frontend_dist_dir,
     )
     runner = web.AppRunner(app)
     await runner.setup()
@@ -147,6 +169,7 @@ def create_api_app(
     analysis_service: TransactionAnalysisService | None = None,
     chat_service: ProjectChatService | None = None,
     pending_action_store: PendingActionStore | None = None,
+    frontend_dist_dir: Path | None = None,
 ) -> web.Application:
     resolved_action_store = _resolve_pending_action_store(
         expense_service=expense_service,
@@ -163,6 +186,8 @@ def create_api_app(
     app[ANALYSIS_SERVICE_KEY] = analysis_service or TransactionAnalysisService()
     app[CHAT_SERVICE_KEY] = resolved_chat_service
     app[PENDING_ACTION_STORE_KEY] = resolved_action_store
+    app.router.add_get(HEALTH_PATH, handle_health)
+    app.router.add_options(HEALTH_PATH, handle_cors_preflight)
     app.router.add_post(AUTH_LOGIN_PATH, handle_login)
     app.router.add_options(AUTH_LOGIN_PATH, handle_cors_preflight)
     app.router.add_get(AUTH_SESSION_PATH, handle_session_check)
@@ -188,6 +213,12 @@ def create_api_app(
     app.router.add_options(AI_ACTION_CONFIRM_PATH, handle_cors_preflight)
     app.router.add_post(AI_ACTION_CANCEL_PATH, handle_cancel_action)
     app.router.add_options(AI_ACTION_CANCEL_PATH, handle_cors_preflight)
+
+    resolved_dist_dir = _resolve_frontend_dist_dir(frontend_dist_dir=frontend_dist_dir)
+    app[HAS_FRONTEND_SPA_KEY] = resolved_dist_dir is not None
+    if resolved_dist_dir is not None:
+        _register_frontend_routes(app=app, dist_dir=resolved_dist_dir)
+
     return app
 
 
@@ -198,7 +229,16 @@ async def require_admin_auth_middleware(
 ) -> web.StreamResponse:
     is_preflight = request.method == HTTPMethod.OPTIONS
     is_public_route = request.path in PUBLIC_PATHS
-    if is_preflight or is_public_route:
+    is_api_route = request.path == API_ROOT_PATH or request.path.startswith(
+        API_PATH_PREFIX,
+    )
+    has_frontend_spa = request.app.get(HAS_FRONTEND_SPA_KEY, False)
+    is_public_frontend_read = (
+        has_frontend_spa
+        and not is_api_route
+        and request.method in {HTTPMethod.GET, HTTPMethod.HEAD}
+    )
+    if is_preflight or is_public_route or is_public_frontend_read:
         return await handler(request)
 
     token = extract_bearer_token(request.headers.get("Authorization"))
@@ -784,7 +824,100 @@ def _serialize_transaction_analysis(
     }
 
 
+async def handle_health(request: web.Request) -> web.Response:
+    """Expose a lightweight unauthenticated liveness endpoint for Render health checks."""
+    return web.json_response(
+        data={"status": "ok"},
+        status=HTTPStatus.OK,
+        headers=CORS_HEADERS,
+    )
+
+
+def _resolve_frontend_dist_dir(*, frontend_dist_dir: Path | None) -> Path | None:
+    if frontend_dist_dir is not None:
+        candidate = frontend_dist_dir
+    else:
+        raw_env_dir = os.getenv(FRONTEND_DIST_VARIABLE, "").strip()
+        candidate = Path(raw_env_dir) if raw_env_dir else DEFAULT_FRONTEND_DIST_DIR
+
+    index_file = candidate / INDEX_HTML_FILENAME
+    return candidate.resolve() if index_file.is_file() else None
+
+
+def _resolve_static_file(
+    *,
+    root_dir: Path,
+    raw_relative_path: str,
+) -> Path | None:
+    cleaned_path = raw_relative_path.lstrip("/")
+    if not cleaned_path:
+        return root_dir / INDEX_HTML_FILENAME
+
+    path_parts = Path(cleaned_path).parts
+    if ".." in path_parts:
+        return None
+
+    candidate = (root_dir / cleaned_path).resolve()
+    if not candidate.is_relative_to(root_dir) or not candidate.is_file():
+        return None
+    return candidate
+
+
+def _register_frontend_routes(
+    *,
+    app: web.Application,
+    dist_dir: Path,
+) -> None:
+    async def handle_frontend_spa(request: web.Request) -> web.StreamResponse:
+        if request.path == API_ROOT_PATH or request.path.startswith(API_PATH_PREFIX):
+            return web.json_response(
+                data={"detail": "Not found"},
+                status=HTTPStatus.NOT_FOUND,
+                headers=CORS_HEADERS,
+            )
+
+        raw_tail = request.match_info.get("tail", "")
+        if ".." in raw_tail:
+            return web.Response(status=HTTPStatus.NOT_FOUND)
+
+        resolved_asset = _resolve_static_file(
+            root_dir=dist_dir,
+            raw_relative_path=raw_tail,
+        )
+        if resolved_asset is not None:
+            headers = (
+                SPA_HTML_HEADERS if resolved_asset.name == INDEX_HTML_FILENAME else None
+            )
+            return web.FileResponse(path=resolved_asset, headers=headers)
+
+        if raw_tail.lstrip("/").startswith(ASSETS_PATH_PREFIX):
+            return web.Response(status=HTTPStatus.NOT_FOUND)
+
+        return web.FileResponse(
+            path=dist_dir / INDEX_HTML_FILENAME,
+            headers=SPA_HTML_HEADERS,
+        )
+
+    app.router.add_get(ROOT_PATH, handle_frontend_spa)
+    app.router.add_get(SPA_FALLBACK_PATH, handle_frontend_spa)
+
+
 def resolve_api_address() -> tuple[str, int]:
+    """Resolve bind host and port from API_PORT or Render's injected PORT."""
     host = os.getenv(API_HOST_VARIABLE, DEFAULT_API_HOST).strip() or DEFAULT_API_HOST
-    raw_port = os.getenv(API_PORT_VARIABLE, str(DEFAULT_API_PORT)).strip()
-    return host, int(raw_port)
+    raw_port = (
+        os.getenv(API_PORT_VARIABLE, "").strip()
+        or os.getenv(RENDER_PORT_VARIABLE, "").strip()
+        or str(DEFAULT_API_PORT)
+    )
+    try:
+        port = int(raw_port)
+    except ValueError:
+        raise ValueError(f"Invalid server port value: {raw_port!r}") from None
+
+    is_port_in_range = MIN_TCP_PORT <= port <= MAX_TCP_PORT
+    if not is_port_in_range:
+        raise ValueError(
+            f"Server port must be between {MIN_TCP_PORT} and {MAX_TCP_PORT}.",
+        )
+    return host, port

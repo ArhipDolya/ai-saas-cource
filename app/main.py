@@ -29,6 +29,7 @@ START_GREETING = "Привіт! Бот працює 👋"
 HELP_COMMAND = "help"
 HELP_MESSAGE = "Це фінансовий бот 💰\nДодати витрату: /expense 120 кава"
 EXPENSE_COMMAND = "expense"
+DROP_PENDING_UPDATES_ON_WEBHOOK_DELETE = False  # Keep queued updates on mode switch.
 LOGGER = logging.getLogger(__name__)
 
 
@@ -78,6 +79,28 @@ async def handle_expense(
     )
 
 
+async def ensure_polling_ready(
+    *,
+    bot: Bot,
+    drop_pending_updates: bool = DROP_PENDING_UPDATES_ON_WEBHOOK_DELETE,
+) -> str | None:
+    """Inspect Telegram webhook state and delete any active webhook before polling."""
+    webhook_info = await bot.get_webhook_info()
+    active_webhook_url = (webhook_info.url or "").strip()
+    if not active_webhook_url:
+        return None
+
+    LOGGER.warning(
+        "Active Telegram webhook detected; deleting before starting polling",
+        extra={
+            "webhook_url": active_webhook_url,
+            "pending_update_count": webhook_info.pending_update_count,
+        },
+    )
+    await bot.delete_webhook(drop_pending_updates=drop_pending_updates)
+    return active_webhook_url
+
+
 async def main() -> None:
     load_dotenv(dotenv_path=ENV_PATH)
     bot_token: str | None = os.getenv(BOT_TOKEN_VARIABLE)
@@ -114,6 +137,7 @@ async def main() -> None:
             dispatcher = create_dispatcher(expense_service=expense_service)
 
             async with Bot(token=bot_token) as bot:
+                await ensure_polling_ready(bot=bot)
                 LOGGER.info("Бот почав роботу")
                 await dispatcher.start_polling(bot)
     finally:
