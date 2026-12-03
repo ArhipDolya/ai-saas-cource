@@ -72,6 +72,65 @@ docker compose down
 
 Цей режим hot reload призначений для розробки.
 
+## Deploy на Render (Free)
+
+Один Web Service запускає HTTP API і Telegram-бота. Під час збірки
+`Dockerfile.render` компілює React через Vite і копіює готовий сайт у Python-образ.
+Браузер відкриває сайт і викликає `/api/...` на тому самому домені. Дані й історія
+AI-чату зберігаються в PostgreSQL, для демо можна використати наявну базу Neon.
+
+З кореня проєкту зберіть образ і перевірте наявність файлів сайту:
+
+```bash
+docker build -f Dockerfile.render -t ai-saas-render .
+docker run --rm --entrypoint sh ai-saas-render -c 'test -s frontend/dist/index.html && test ! -e .env'
+```
+
+Render збирає коміт із GitHub. Після того як коміт із `Dockerfile.render` є в
+`main`, відкрийте **New → Web Service** і виберіть:
+
+| Поле | Значення |
+| --- | --- |
+| Repository | `ArhipDolya/ai-saas-cource` |
+| Name | `ai-saas-cource` |
+| Project / Environment | `ai saas course` / `Production` |
+| Branch | `main` |
+| Language | `Docker` |
+| Region | Frankfurt (EU Central) |
+| Root Directory | Залишити порожнім |
+| Compute | Free |
+| Advanced → Dockerfile Path | `./Dockerfile.render` |
+| Advanced → Docker Build Context Directory | `.` |
+| Advanced → Docker Command | Залишити порожнім |
+| Advanced → Health Check Path | `/health` |
+
+У **Environment Variables** додайте:
+
+| Ключ | Значення |
+| --- | --- |
+| `BOT_TOKEN` | Токен Telegram-бота від BotFather |
+| `DATABASE_URL` | Рядок підключення до Neon зі збереженими параметрами SSL |
+| `ADMIN_PASSWORD` | Окремий випадковий пароль для входу в опублікований дашборд |
+| `GEMINI_API_KEY` | Ключ Gemini для AI-аналізу та чату |
+| `TELEGRAM_WEBHOOK_SECRET` | Випадковий секрет, наприклад згенерований через `openssl rand -hex 32` |
+
+Render задає `PORT` і `RENDER_EXTERNAL_URL` автоматично. Для локального Compose
+використовуйте окремий токен бота. Telegram доставляє оновлення для одного бота
+через webhook або через polling залежно від його поточної конфігурації.
+
+Після **Deploy web service** відкрийте URL зі сторінки сервісу:
+
+1. `GET /health` повертає HTTP 200. Головна сторінка показує форму входу.
+2. Увійдіть через `ADMIN_PASSWORD`. Переконайтеся, що завантажуються баланс і
+   операції. Створіть і видаліть тестову операцію, щоб перевірити запис у Neon.
+3. На тестових даних запустіть AI-аналіз або поставте запитання в чаті.
+4. Надішліть боту `/start`. Перевірте відповідь і логи Render.
+
+Free Web Service засинає після 15 хвилин без вхідного трафіку. Перший запит у
+браузері або webhook може чекати на холодний запуск. Після перезапуску
+дашборд може попросити ввійти знову.
+[Render Free](https://render.com/docs/free) · [Docker on Render](https://render.com/docs/docker)
+
 ## Локальний запуск без Docker
 
 Потрібен Python 3.10 або новіший. Не запускайте локального бота одночасно з контейнером.

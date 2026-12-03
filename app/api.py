@@ -3,6 +3,7 @@ import json
 import logging
 import os
 from http import HTTPMethod, HTTPStatus
+from pathlib import Path
 from typing import Any
 
 import psycopg
@@ -53,6 +54,8 @@ from app.expenses import (
     parse_transaction_payload,
 )
 from app.prompts import PromptTemplateError
+from app.telegram_webhook import TELEGRAM_WEBHOOK_ROUTE
+
 
 AUTH_LOGIN_PATH = "/api/auth/login"
 AUTH_SESSION_PATH = "/api/auth/session"
@@ -67,6 +70,13 @@ DEFAULT_API_HOST = "0.0.0.0"  # Bind all interfaces for local and Docker access
 DEFAULT_API_PORT = 8000  # Default HTTP port for backend API
 API_HOST_VARIABLE = "API_HOST"
 API_PORT_VARIABLE = "API_PORT"
+RENDER_PORT_VARIABLE = "PORT"
+HEALTH_PATH = "/health"
+FRONTEND_INDEX_PATH = "/"
+FRONTEND_ASSETS_PATH = "/assets"
+FRONTEND_INDEX_NAME = "index.html"
+FRONTEND_ASSETS_NAME = "assets"
+FRONTEND_ASSETS_ROUTE = "frontend-assets"
 CORS_HEADERS = {
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
@@ -104,27 +114,18 @@ CHAT_SERVICE_KEY: web.AppKey[ProjectChatService] = web.AppKey(
 PENDING_ACTION_STORE_KEY: web.AppKey[Any] = web.AppKey(
     "pending_action_store",
 )
-PUBLIC_PATHS = frozenset({AUTH_LOGIN_PATH})
+PUBLIC_PATHS = frozenset({AUTH_LOGIN_PATH, HEALTH_PATH, FRONTEND_INDEX_PATH})
+PUBLIC_ROUTE_NAMES = frozenset({FRONTEND_ASSETS_ROUTE, TELEGRAM_WEBHOOK_ROUTE})
 LOGGER = logging.getLogger(__name__)
 
 
 async def start_api_server(
     *,
-    expense_service: ExpenseService,
-    auth_service: AdminAuthService,
-    analysis_service: TransactionAnalysisService | None = None,
-    chat_service: ProjectChatService | None = None,
-    pending_action_store: PendingActionStore | None = None,
+    app: web.Application,
     host: str = DEFAULT_API_HOST,
     port: int = DEFAULT_API_PORT,
 ) -> web.AppRunner:
-    app = create_api_app(
-        expense_service=expense_service,
-        auth_service=auth_service,
-        analysis_service=analysis_service,
-        chat_service=chat_service,
-        pending_action_store=pending_action_store,
-    )
+    """Bind the fully configured API app to its HTTP address."""
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(
@@ -132,7 +133,11 @@ async def start_api_server(
         host=host,
         port=port,
     )
-    await site.start()
+    try:
+        await site.start()
+    except OSError:
+        await runner.cleanup()
+        raise
     LOGGER.info(
         "API server started",
         extra={"host": host, "port": port},
@@ -147,6 +152,7 @@ def create_api_app(
     analysis_service: TransactionAnalysisService | None = None,
     chat_service: ProjectChatService | None = None,
     pending_action_store: PendingActionStore | None = None,
+    frontend_dir: Path | None = None,
 ) -> web.Application:
     resolved_action_store = _resolve_pending_action_store(
         expense_service=expense_service,
@@ -163,6 +169,9 @@ def create_api_app(
     app[ANALYSIS_SERVICE_KEY] = analysis_service or TransactionAnalysisService()
     app[CHAT_SERVICE_KEY] = resolved_chat_service
     app[PENDING_ACTION_STORE_KEY] = resolved_action_store
+    app.router.add_get(HEALTH_PATH, handle_health)
+    if frontend_dir is not None:
+        register_frontend(app=app, frontend_dir=frontend_dir)
     app.router.add_post(AUTH_LOGIN_PATH, handle_login)
     app.router.add_options(AUTH_LOGIN_PATH, handle_cors_preflight)
     app.router.add_get(AUTH_SESSION_PATH, handle_session_check)
@@ -191,14 +200,38 @@ def create_api_app(
     return app
 
 
+def register_frontend(*, app: web.Application, frontend_dir: Path) -> None:
+    """Serve the built dashboard and its hashed Vite assets on the API origin."""
+    index_path = frontend_dir / FRONTEND_INDEX_NAME
+    if not index_path.is_file():
+        raise FileNotFoundError(index_path)
+
+    async def serve_index(_request: web.Request) -> web.FileResponse:
+        """Return the entry page so the browser can load the current asset bundle."""
+        return web.FileResponse(index_path)
+
+    app.router.add_get(FRONTEND_INDEX_PATH, serve_index)
+    app.router.add_static(
+        FRONTEND_ASSETS_PATH,
+        frontend_dir / FRONTEND_ASSETS_NAME,
+        name=FRONTEND_ASSETS_ROUTE,
+    )
+
+
+async def handle_health(_request: web.Request) -> web.Response:
+    """Respond once the configured application has started accepting HTTP requests."""
+    return web.Response(status=HTTPStatus.OK)
+
+
 @web.middleware
 async def require_admin_auth_middleware(
     request: web.Request,
     handler: Handler,
 ) -> web.StreamResponse:
     is_preflight = request.method == HTTPMethod.OPTIONS
-    is_public_route = request.path in PUBLIC_PATHS
-    if is_preflight or is_public_route:
+    is_public_path = request.path in PUBLIC_PATHS
+    is_public_route = request.match_info.route.name in PUBLIC_ROUTE_NAMES
+    if is_preflight or is_public_path or is_public_route:
         return await handler(request)
 
     token = extract_bearer_token(request.headers.get("Authorization"))
@@ -785,6 +818,9 @@ def _serialize_transaction_analysis(
 
 
 def resolve_api_address() -> tuple[str, int]:
+    """Use the platform HTTP port when present, with the local API port as a fallback."""
     host = os.getenv(API_HOST_VARIABLE, DEFAULT_API_HOST).strip() or DEFAULT_API_HOST
-    raw_port = os.getenv(API_PORT_VARIABLE, str(DEFAULT_API_PORT)).strip()
+    render_port = os.getenv(RENDER_PORT_VARIABLE, "").strip()
+    local_port = os.getenv(API_PORT_VARIABLE, str(DEFAULT_API_PORT)).strip()
+    raw_port = render_port or local_port
     return host, int(raw_port)
