@@ -1,8 +1,6 @@
 import asyncio
 import logging
 import os
-import signal
-from pathlib import Path
 
 import psycopg
 from aiogram import Bot, Dispatcher
@@ -14,7 +12,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.actions import PostgresPendingActionStore
 from app.ai import TransactionAnalysisService
-from app.api import create_api_app, resolve_api_address, start_api_server
+from app.api import resolve_api_address, start_api_server
 from app.auth import AdminAuthConfigError, AdminAuthService, load_admin_password
 from app.chat import ProjectChatService
 from app.database import (
@@ -25,15 +23,8 @@ from app.database import (
     initialize_database,
 )
 from app.expenses import ExpenseService, ExpenseValidationError, parse_expense
-from app.telegram_webhook import (
-    TELEGRAM_WEBHOOK_SECRET_VARIABLE,
-    register_telegram_webhook,
-)
-
 
 BOT_TOKEN_VARIABLE = "BOT_TOKEN"
-FRONTEND_DIST_VARIABLE = "FRONTEND_DIST"
-RENDER_EXTERNAL_URL_VARIABLE = "RENDER_EXTERNAL_URL"
 START_GREETING = "Привіт! Бот працює 👋"
 HELP_COMMAND = "help"
 HELP_MESSAGE = "Це фінансовий бот 💰\nДодати витрату: /expense 120 кава"
@@ -96,9 +87,7 @@ async def main() -> None:
     admin_password = load_admin_password()
     auth_service = AdminAuthService(admin_password=admin_password)
     engine = create_database_engine()
-    frontend_dist = os.getenv(FRONTEND_DIST_VARIABLE, "").strip()
-    frontend_dir: Path | None = Path(frontend_dist) if frontend_dist else None
-    public_url = os.getenv(RENDER_EXTERNAL_URL_VARIABLE, "").strip()
+    api_runner = None
     try:
         await asyncio.to_thread(initialize_database, engine=engine)
         expense_service = ExpenseService(engine)
@@ -113,52 +102,24 @@ async def main() -> None:
                 pending_action_store=pending_action_store,
                 checkpointer=checkpointer,
             )
-            app = create_api_app(
+            api_runner = await start_api_server(
                 expense_service=expense_service,
                 auth_service=auth_service,
                 analysis_service=analysis_service,
                 chat_service=chat_service,
                 pending_action_store=pending_action_store,
-                frontend_dir=frontend_dir,
+                host=api_host,
+                port=api_port,
             )
             dispatcher = create_dispatcher(expense_service=expense_service)
 
             async with Bot(token=bot_token) as bot:
-                if public_url:
-                    register_telegram_webhook(
-                        app=app,
-                        dispatcher=dispatcher,
-                        bot=bot,
-                        public_url=public_url,
-                        secret_token=os.getenv(TELEGRAM_WEBHOOK_SECRET_VARIABLE, ""),
-                    )
-                api_runner = await start_api_server(
-                    app=app,
-                    host=api_host,
-                    port=api_port,
-                )
-                try:
-                    if public_url:
-                        LOGGER.info("Telegram bot is receiving updates by webhook")
-                        await wait_for_webhook_shutdown()
-                    else:
-                        LOGGER.info("Бот почав роботу")
-                        await dispatcher.start_polling(bot, close_bot_session=False)
-                finally:
-                    await api_runner.cleanup()
+                LOGGER.info("Бот почав роботу")
+                await dispatcher.start_polling(bot)
     finally:
+        if api_runner is not None:
+            await api_runner.cleanup()
         await asyncio.to_thread(engine.dispose)
-
-
-async def wait_for_webhook_shutdown() -> None:
-    """Keep the Render process alive until the platform stops the container."""
-    loop = asyncio.get_running_loop()
-    shutdown = asyncio.Event()
-    loop.add_signal_handler(signal.SIGTERM, shutdown.set)
-    try:
-        await shutdown.wait()
-    finally:
-        loop.remove_signal_handler(signal.SIGTERM)
 
 
 def create_dispatcher(expense_service: ExpenseService) -> Dispatcher:
