@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+    branches:
+      - main
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    name: Preflight CI
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install Python dependencies and detect-secrets
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt detect-secrets==1.5.0
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install frontend dependencies
+        run: npm --prefix frontend install --no-audit --no-fund
+
+      - name: Run preflight checks
+        env:
+          BOT_TOKEN: "${{ secrets.BOT_TOKEN || 'ci-preflight-bot-token' }}"  # pragma: allowlist secret
+          DATABASE_URL: "${{ secrets.DATABASE_URL || 'ci-preflight-database-url' }}"  # pragma: allowlist secret
+          ADMIN_PASSWORD: "${{ secrets.ADMIN_PASSWORD || 'ci-preflight-admin-pw' }}"  # pragma: allowlist secret
+          GEMINI_API_KEY: "${{ secrets.GEMINI_API_KEY || 'ci-preflight-gemini-key' }}"  # pragma: allowlist secret
+        run: python scripts/preflight.py
